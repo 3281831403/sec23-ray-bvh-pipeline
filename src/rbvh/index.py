@@ -1,24 +1,28 @@
 """Score estimates and per tier postings.
 
-Every accepted primitive group is filed under each target 分块档, so a request can
-walk the short list for its 分块档 instead of the whole library.  The
-estimate is the percentage of the target rays that reaches the screen, worked
-out from the rays the target receives.
+Every accepted primitive group is filed under the target 分块档 tiles it can
+actually serve: a tile can only be served by a group whose extent covers it
+(the builder never enlarges a node).  Each tier keeps its posting list ordered
+by the reference score, best first, so a request walks only the prefix it can
+use instead of the whole library.
 
-A tile can only be served by a group whose extent covers it, because the builder never enlarges a node.
+The estimate is the integer percentage-like score from the independent
+reference reader::
 
-Serialisation writes the whole structure out as JSON with one space of
-indentation: easy to inspect by hand, which matters while the tier table is
-still moving.  A revision stamp is written on every call so a stale payload can
-be told from a fresh one.
+    unit = max(1, (tier.w * tier.h) // 32)
+    rate = min-ish source ray load capped at the tier rate (strict ``<`` rule)
+    score = clamp(200 + 6 * ((rate * 1000) // unit), 0, 1000)
 
-One unit is charged per primitive group and 分块档 placement.
+Serialization is a compact, deterministic binary codec (magic + version +
+varint fields).  It carries the record table only; the sorted postings are
+derived from it on load, so ``serialize(deserialize(data)) == data`` and two
+builds of the same batch produce byte-identical payloads.  There is no global
+revision counter, timestamp or randomness in the payload.
+
+Accounting: one unit is charged per accepted primitive group compiled.
 """
 
 from __future__ import annotations
-
-import itertools
-import json
 
 from . import Meter
 
@@ -33,10 +37,14 @@ TIERS = (
 TIER_BY_NAME = {tier["name"]: tier for tier in TIERS}
 
 SCORE_MAX = 1000
+SCORE_MIN = 0
 
 _MAGIC = "RBV1"
+_MAGIC_BYTES = _MAGIC.encode("ascii")
+_FORMAT_VERSION = 2
 
-_WRITES = itertools.count(1)
+_SHAPE_CODES = {"tri": 0, "quad": 1, "mesh": 2, "inst": 3}
+_CODE_SHAPES = {code: shape for shape, code in _SHAPE_CODES.items()}
 
 
 def unit_of(tier):
@@ -45,13 +53,37 @@ def unit_of(tier):
 
 
 def score_of(record, tier):
-    """Predicted score for one primitive group at one 分块档."""
-    return round(200 + 6 * ((tier["rate"] * 1000) / unit_of(tier)), 3)
+    """Predicted integer score for one primitive group at one 分块档.
+
+    Mirrors the independent reference calculation exactly (integer division
+    and the inclusive ``[0, 1000]`` clamp).
+    """
+    unit = unit_of(tier)
+    rate = record["rays"] if record["rays"] < tier["rate"] else tier["rate"]
+    score = 200 + 6 * ((rate * 1000) // unit)
+    return min(SCORE_MAX, max(SCORE_MIN, score))
 
 
 def feeds(record, tier):
-    """True when the target only has to reduce the source."""
+    """True when the group extent covers the tile (the target only reduces)."""
     return record["w"] >= tier["w"] and record["h"] >= tier["h"]
+
+
+def build_postings(records):
+    """Feed-only posting lists, each sorted best-first by ``(-score, name)``.
+
+    Postings hold positions into ``records``; record ids equal those positions
+    for intake-produced batches.
+    """
+    postings = {tier["name"]: [] for tier in TIERS}
+    for index, record in enumerate(records):
+        for tier in TIERS:
+            if feeds(record, tier):
+                postings[tier["name"]].append(index)
+    for name, ids in postings.items():
+        tier = TIER_BY_NAME[name]
+        ids.sort(key=lambda pos: (-score_of(records[pos], tier), records[pos]["name"]))
+    return postings
 
 
 def _structure(records, postings):
@@ -64,31 +96,111 @@ def _structure(records, postings):
 
 
 def build(records, meter=None):
-    """File every primitive group under every 分块档; one unit per placement."""
+    """Compile records into the tier posting structure.
+
+    One abstract unit is charged per accepted primitive group filed.
+    """
     meter = meter if meter is not None else Meter()
-    postings = {tier["name"]: [] for tier in TIERS}
-    for record in records:
-        for tier in TIERS:
-            meter.charge(1)
-            postings[tier["name"]].append(record["id"])
-    return _structure(records, postings)
+    for _record in records:
+        meter.charge(1)
+    return _structure(records, build_postings(records))
+
+
+# ---------------------------------------------------------------------------
+# Compact deterministic binary codec
+# ---------------------------------------------------------------------------
+
+def _encode_varint(value):
+    if value < 0:
+        raise ValueError("varint needs a non-negative integer")
+    out = bytearray()
+    while value >= 0x80:
+        out.append((value & 0x7F) | 0x80)
+        value >>= 7
+    out.append(value)
+    return bytes(out)
+
+
+def _decode_varint(data, pos):
+    result = 0
+    shift = 0
+    while True:
+        if pos >= len(data):
+            raise ValueError("truncated index payload")
+        byte = data[pos]
+        pos += 1
+        result |= (byte & 0x7F) << shift
+        if byte < 0x80:
+            return result, pos
+        shift += 7
+        if shift > 63:
+            raise ValueError("varint too long")
 
 
 def serialize(index):
-    """Write the index out as bytes."""
-    payload = {
-        "magic": _MAGIC,
-        "revision": next(_WRITES),
-        "records": index["records"],
-        "postings": index["postings"],
-    }
-    return json.dumps(payload, indent=1).encode("utf-8")
+    """Write the record table out as canonical compact bytes."""
+    records = index["records"]
+    out = bytearray()
+    out.extend(_MAGIC_BYTES)
+    out.append(_FORMAT_VERSION)
+    out.extend(_encode_varint(len(records)))
+    for record in records:
+        name = record["name"].encode("utf-8")
+        if len(name) > 255:
+            raise ValueError("name too long for payload")
+        out.extend(_encode_varint(len(name)))
+        out.extend(name)
+        shape = record["shape"]
+        if shape not in _SHAPE_CODES:
+            raise ValueError("unknown shape %r" % (shape,))
+        out.append(_SHAPE_CODES[shape])
+        out.extend(_encode_varint(record["w"]))
+        out.extend(_encode_varint(record["h"]))
+        out.extend(_encode_varint(record["rays"]))
+        out.extend(_encode_varint(record["us"]))
+    return bytes(out)
 
 
 def deserialize(data):
     """Rebuild an index from :func:`serialize` output."""
-    payload = json.loads(data.decode("utf-8"))
-    if payload.get("magic") != _MAGIC:
+    data = bytes(data)
+    if len(data) < len(_MAGIC_BYTES) or data[: len(_MAGIC_BYTES)] != _MAGIC_BYTES:
         raise ValueError("unknown index payload")
-    postings = {name: list(ids) for name, ids in payload["postings"].items()}
-    return _structure(payload["records"], postings)
+    pos = len(_MAGIC_BYTES)
+    version = data[pos]
+    pos += 1
+    if version != _FORMAT_VERSION:
+        raise ValueError("unsupported index payload version %d" % version)
+    count, pos = _decode_varint(data, pos)
+    records = []
+    for record_id in range(count):
+        name_len, pos = _decode_varint(data, pos)
+        name_end = pos + name_len
+        if name_end > len(data):
+            raise ValueError("truncated record name")
+        name = data[pos:name_end].decode("utf-8")
+        pos = name_end
+        shape_code = data[pos]
+        pos += 1
+        if shape_code not in _CODE_SHAPES:
+            raise ValueError("unknown shape code %d" % shape_code)
+        shape = _CODE_SHAPES[shape_code]
+        width, pos = _decode_varint(data, pos)
+        height, pos = _decode_varint(data, pos)
+        rays, pos = _decode_varint(data, pos)
+        us, pos = _decode_varint(data, pos)
+        records.append(
+            {
+                "id": record_id,
+                "name": name,
+                "shape": shape,
+                "w": width,
+                "h": height,
+                "rays": rays,
+                "us": us,
+            }
+        )
+    if pos != len(data):
+        raise ValueError("trailing bytes in index payload")
+    # Rebuild the derived posting structure through the same compiler.
+    return build(records)
