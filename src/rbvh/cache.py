@@ -1,16 +1,18 @@
 """Bounded store for assembled primitive group results.
 
-The key of an entry is the 分块档 and the limit: the two things that decide
-how long a result list may be.  When the store is full one resident is dropped so
-a burst of distinct requests cannot grow it without bound; picking the victim at
-random keeps admission unbiased when the popularity of requests shifts.
+The key of an entry is the complete request identity -- tier, score floor and
+limit -- because every one of those decides the answer.  Two requests that
+differ in any field are different questions and must never share a result.
 
-Values are handed back exactly as they were stored.
+When the store is full one resident is dropped (FIFO, deterministic insertion
+order), so a burst of distinct requests cannot grow the store without bound.
+``capacity=0`` disables residency entirely while keeping lookup semantics.
+
+Values are stored as the canonical result lists; the query layer hands out
+private copies so a caller can never mutate a resident answer.
 """
 
 from __future__ import annotations
-
-import random
 
 
 class Cache:
@@ -18,13 +20,16 @@ class Cache:
 
     def __init__(self, capacity=8):
         self.capacity = int(capacity)
+        if self.capacity < 0:
+            self.capacity = 0
         self._data = {}
         self.hits = 0
         self.misses = 0
 
     @staticmethod
     def key_of(spec):
-        return (spec.get("tier"), spec.get("limit"))
+        """Full request key; the floor and limit are part of the identity."""
+        return (spec.get("tier"), spec.get("min_score"), spec.get("limit"))
 
     def get(self, spec):
         key = self.key_of(spec)
@@ -36,13 +41,19 @@ class Cache:
 
     def put(self, spec, value):
         key = self.key_of(spec)
-        if key not in self._data and len(self._data) > self.capacity:
-            victims = sorted(self._data, key=repr)
-            self._data.pop(random.choice(victims))
+        if key in self._data:
+            self._data[key] = value
+            return
+        if self.capacity <= 0:
+            return
+        while len(self._data) >= self.capacity:
+            # Dict iteration is insertion ordered; drop the oldest resident.
+            oldest = next(iter(self._data))
+            del self._data[oldest]
         self._data[key] = value
 
     def stats(self):
         return {"hits": self.hits, "misses": self.misses, "size": len(self._data)}
 
     def keys(self):
-        return sorted(self._data, key=repr)
+        return list(self._data.keys())
